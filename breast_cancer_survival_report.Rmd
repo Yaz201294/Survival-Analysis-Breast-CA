@@ -1,0 +1,249 @@
+---
+title: "Breast Cancer Survival Analysis — RREAAAPP Report"
+author: "Automated Reproducible R Pipeline (R 4.6.1)"
+date: "2026-12-19"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(gt)
+library(knitr)
+library(base64enc)
+
+# Resolve project root whether knit from /reports or project root
+root_dir <- if (dir.exists("outputs/objects")) "." else ".."
+res <- readRDS(file.path(root_dir, "outputs", "objects", "rreaaapp_results.rds"))
+fig_path <- function(fname) file.path(root_dir, "outputs", "figures", fname)
+
+# Embed figures as base64 data URIs so HTML report is 100% self-contained
+embed_fig <- function(fname, caption = "", width = "96%") {
+  p <- fig_path(fname)
+  uri <- base64enc::dataURI(file = p, mime = "image/png")
+  cat(sprintf(
+    '\n<figure style="margin: 18px 0; text-align: center;">\n  <img src="%s" alt="%s" style="max-width: %s; height: auto; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; background: #fff;" />\n  <figcaption style="font-size: 0.88em; color: #4a5568; margin-top: 6px;"><em>%s</em></figcaption>\n</figure>\n',
+    uri, caption, width, caption
+  ))
+}
+```
+
+<div style="background:#f0f7fc; border-left:4px solid #0072B2; padding:14px 18px; margin:16px 0; border-radius:4px;">
+<strong>Executive Summary:</strong> Among <strong>`r format(res$n_total, big.mark=",")`</strong> breast cancer patients followed for a reverse-KM median of <strong>`r sprintf("%.1f", res$rev_med["median"])` months</strong> (95% CI: `r sprintf("%.1f–%.1f", res$rev_med["0.95LCL"], res$rev_med["0.95UCL"])`), <strong>`r res$n_events` deaths (`r sprintf("%.1f%%", 100 * res$n_events / res$n_total)`)</strong> occurred. Overall median survival was <strong>not reached (NR)</strong>; 1-, 3-, and 5-year overall survival probabilities were <strong>99.7%</strong>, <strong>96.6%</strong>, and <strong>91.8%</strong>, respectively. In adjusted multivariable Cox proportional hazards regression (complete-case <em>n</em> = `r res$primary_glance$n`, `r res$primary_glance$nevent` events, C-index = `r sprintf("%.3f", res$primary_glance$concordance)`), <strong>pathologic tumor size</strong> (aHR 1.48 per cm, 95% CI: 1.13–1.95, <em>p</em> = 0.005) and <strong>positive axillary lymph node count</strong> (aHR 1.14 per node, 95% CI: 1.04–1.26, <em>p</em> = 0.007) were the two statistically significant independent predictors of mortality. The proportional hazards assumption was satisfied globally (<code>cox.zph</code> <em>p</em> = 0.782). Findings were robust across complete-case and `"Unknown"`-category sensitivity models (<em>n</em> = 1,121, 66 events, C-index = 0.761).
+</div>
+
+---
+
+# **R**eason — Research Question & Endpoint
+
+- **Objective:** Evaluate the relationship between clinicopathologic prognostic factors and overall survival in patients with breast cancer (`Breast_cancer_survival_AAA.sav`).
+- **Endpoint specification:** There is no column literally named `outcome` in the source SPSS file. The survival endpoint is confirmed as right-censored `Surv(time, status == 1)`:
+  - `time`: Follow-up time in **months** (range `2.63–133.80`).
+  - `status`: Vital status (`0 = Censored`, `n = 1,135` [94.0%]; `1 = Died`, `n = 72` [6.0%]).
+- **Candidate predictors:** Age (`age`), pathologic tumor size (`pathsize` continuous / `pathscat` categorical), axillary lymph node involvement (`lnpos` count / `ln_yesno` binary), histologic grade (`histgrad`), estrogen receptor status (`er`), and progesterone receptor status (`pr`).
+- **Identifier handling:** `id` is treated strictly as a patient identifier and excluded from all modeling and stratification.
+- **Framework:** Structured sequentially across the 8 **RREAAAPP** stages: *Reason, Read, Explore, Assume, Analyse, Assess, Present, Publish* using **strictly pre-installed R packages** (`R 4.6.1`).
+
+---
+
+# **R**ead — Data Import, Cleaning & Schema Audit
+
+The raw SPSS file was copied unmodified to `data/Breast_cancer_survival_AAA.sav` and imported via `haven::read_sav()`. Column names were standardized with `janitor::clean_names()`. All `haven_labelled` variables were audited for hidden sentinel codes (`Unknown`, `99`, `-1`, etc.) before converting to clean factors:
+
+- `histgrad` (`4 = Unknown` unused): observed non-NA codes `1, 2, 3` (`Grade 1`, `Grade 2`, `Grade 3`).
+- `er` and `pr` (`2 = Unknown` unused): observed non-NA codes `0, 1` (`Negative`, `Positive`).
+- `pathscat` (`0 = 0 cm` has **0 rows** — dropped after audit): observed non-NA codes `1, 2, 3` (`<= 2 cm`, `2-5 cm`, `> 5 cm`).
+- `ln_yesno`: `0, 1` (`No`, `Yes`).
+- `status`: `0, 1` (`Censored`, `Died`).
+- **Duplicate & ID audit:** `r res$n_dup_id` duplicate IDs, `r res$n_dup_rows` duplicate covariate rows (excluding `id`), and `r res$n_missing_ids` skipped IDs across the numeric span `1–1,266` (`1,207` rows retained).
+
+```{r raw-meta-table}
+knitr::kable(res$raw_meta, caption = "Raw Dataset Schema and Missingness Summary (Breast_cancer_survival_AAA.sav)")
+```
+
+---
+
+# **E**xplore — Data Quality, Distributions, Outliers & Missing Data
+
+## Consistency & Data-Entry Error Checks
+- **Follow-up time `<= 0`:** `0` rows.
+- **Implausible age (`< 18` or `> 100` yrs):** `0` rows.
+- **Implausible tumor size (`<= 0` or `> 20` cm):** `0` rows.
+- **Negative lymph node count (`< 0`):** `0` rows.
+- **Cross-variable consistency `ln_yesno` vs. `lnpos`:** `r res$n_ln_mismatch` mismatches (100% consistent).
+- **Cross-variable consistency `pathscat` vs. `pathsize`:** `r res$n_path_mismatch` mismatches (100% consistent).
+
+## Numerical Distributions & Outliers
+
+```{r num-summary-table}
+knitr::kable(res$num_summary, caption = "Numerical Variable Distributions, Skewness, and Tukey IQR Outlier Counts")
+```
+
+- `age` is approximately symmetric (mean 56.4, SD 13.3, median 56.0, skewness 0.05) with **0 outliers**.
+- `pathsize` is moderately right-skewed (skewness 1.34; 30 values above Tukey upper fence of 4.0 cm, max 7.0 cm) — clinically plausible larger tumors.
+- `lnpos` is strongly zero-inflated and right-skewed (skewness 5.35; Q1 = Q3 = 0, so all 278 node-positive patients mathematically exceed Tukey's upper fence of 0.0; max 35 positive nodes, with 23 patients having >= 10 positive nodes). Clinically plausible heavy nodal burden rather than data entry error.
+- `time` spans `2.63–133.80` months (median 42.97, IQR 22.55–65.58; 4 values slightly above Tukey upper fence of 130.13 months).
+
+```{r eda-figs, results='asis'}
+embed_fig("fig01_numeric_histograms.png", "Figure 1. Histograms of continuous variables (dashed orange line indicates median).")
+embed_fig("fig02_numeric_boxplots.png", "Figure 2. Boxplots of continuous variables stratified by vital status.")
+embed_fig("fig03_categorical_bars.png", "Figure 3. Categorical variable distributions including missing (NA) entries.")
+embed_fig("fig04_missingness_summary.png", "Figure 4. Missingness percentages by variable (Panel A) and top co-missingness patterns (Panel B).")
+```
+
+## Baseline Descriptive Table (Table 1)
+
+```{r table1, results='asis'}
+cat(gt::as_raw_html(res$gt_tbl1))
+```
+
+## Missing Data Audit & Comparison (Table 2)
+
+Complete-case availability for all six primary clinicopathologic covariates (`age`, `pathsize`, `lnpos`, `histgrad`, `er`, `pr`) yields **`r sum(res$miss_patterns$n[res$miss_patterns$Missing_Pattern == "Complete (none missing)"])` patients (54.7%) with 40 deaths (6.1%)**, versus **547 incomplete records (45.3%) with 32 deaths (5.9%)**.
+
+```{r table2-patterns}
+knitr::kable(res$miss_patterns, caption = "Table 2b. Co-Missingness Patterns, Event Counts, and Median Follow-Up")
+```
+
+```{r table2, results='asis'}
+cat(gt::as_raw_html(res$gt_tbl2))
+```
+
+---
+
+# **A**ssume — Survival Analysis Assumptions Audit
+
+| Assumption | Assessment in This Dataset | Status / Caveat |
+|---|---|---|
+| **1. Non-informative censoring** | Reverse-KM median follow-up is **`r sprintf("%.1f", res$rev_med["median"])` mo** (95% CI: `r sprintf("%.1f–%.1f", res$rev_med["0.95LCL"], res$rev_med["0.95UCL"])`). Vital status event rates are nearly identical between complete (6.1%) and incomplete (5.9%) cases. Censoring-reason metadata is unavailable. | Plausible; unmeasured informative loss-to-follow-up cannot be ruled out. |
+| **2. Independent observations** | Zero duplicate `id` values (`1,207` distinct patients) and zero duplicate covariate rows. | Satisfied (no hospital/site clustering variable provided). |
+| **3. Comparability across recruitment periods** | No recruitment date, diagnosis year, or study-era variable is included in `Breast_cancer_survival_AAA.sav`. | **Unverifiable limitation** — confirm enrollment period against source protocol. |
+| **4. Clearly defined starting point (time zero)** | All follow-up durations are strictly positive (`2.63–133.80` mo; zero negative or zero times). Exact anchor (diagnosis vs. surgery) is not encoded in metadata. | Numerically clean; confirm exact clinical time-zero definition. |
+| **5. Accurate event recording** | `status` is strictly binary (`0`/`1`, zero missing). Cause-specific vs. all-cause mortality is not differentiated in the file. | Treated as overall survival; verify cause-of-death coding if disease-specific survival is intended. |
+
+---
+
+# **A**nalyse — Kaplan–Meier Estimation & Log-Rank Tests
+
+Because only `6.0%` of patients died (`72/1,207`), **median survival was not reached (NR)** overall or in any individual subgroup. Accordingly, **1-, 3-, and 5-year survival probabilities (95% log–log CI)** and **60-month restricted mean survival time (RMST)** are presented alongside log-rank tests.
+
+> **Sparse-cell caution:** The `pathscat > 5 cm` subgroup contains only **12 patients** (`2` observed events vs. `0.48` expected events under the null), producing very wide 5-year survival CIs (`59.3%`, 95% CI: `7.7–89.9%`). Continuous `pathsize` modeling is preferred for primary multivariable inference.
+
+```{r table3, results='asis'}
+cat(gt::as_raw_html(res$gt_tbl3))
+```
+
+```{r km-figs, results='asis'}
+embed_fig("fig05_km_overall.png", "Figure 5. Overall Kaplan–Meier survival curve with 95% log–log confidence band and aligned number-at-risk table.")
+embed_fig("fig06_km_tumor_nodal.png", "Figure 6. Stratified Kaplan–Meier curves and risk tables by tumor size category, lymph node involvement, and positive lymph node group.")
+embed_fig("fig07_km_grade_receptors.png", "Figure 7. Stratified Kaplan–Meier curves and risk tables by histologic grade, ER status, and PR status.")
+embed_fig("fig08_km_age_groups.png", "Figure 8. Stratified Kaplan–Meier curves and risk table by age group.")
+```
+
+---
+
+# **A**ssess — Cox PH Modeling, Functional Form, PH Assumption & Diagnostics
+
+All regression extraction used `broom::tidy()` and `broom::glance()` alongside `gtsummary::tbl_regression()`.
+
+## Univariable Cox PH Regression (Table 4)
+
+Both continuous (`pathsize`, `lnpos`, `log1p(lnpos)`) and categorical (`pathscat`, `ln_yesno`) specifications were evaluated univariably. All clinicopathologic variables except `histgrad` (where Grade 1 has only 2 deaths) showed statistically significant unadjusted associations with overall survival (`p < 0.05`).
+
+```{r table4, results='asis'}
+cat(gt::as_raw_html(res$gt_tbl4))
+```
+
+## Model Building, EPV Audit, Functional Form & Interactions
+
+- **Primary model selection (*a priori* clinical covariates):** `Model A` (`age + pathsize + lnpos + histgrad + er + pr`, complete-case *n* = 660, 40 deaths, 7 df) avoids collinearity between redundant pairs (`pathsize`/`pathscat` and `lnpos`/`ln_yesno`).
+- **EPV audit:** Complete-case `Model A` has **EPV = 5.71** (`40 / 7`, below the conventional rule-of-thumb of 10). Therefore, parsimonious (`EPV = 8.00`) and `"Unknown"`-category sensitivity models (`n = 1,121`, `66` deaths, `EPV = 6.60`) were fitted alongside `Model A` to verify coefficient stability.
+- **Functional form check (natural splines vs. linear):** No statistically significant nonlinearity was detected for `age` (`p = 0.579`), `pathsize` (`p = 0.320`), or `lnpos` with clinical knots at 1 and 3 nodes (`p = 0.727`). `log1p(lnpos)` did not meaningfully improve AIC (`dAIC = +0.62`, worse than linear `lnpos`), so **linear `lnpos`** was retained in the primary model.
+
+```{r ff-int-tables}
+knitr::kable(res$ff_df, caption = "Functional Form Checks — Natural Splines vs. Linear Specification (Complete-Case Adjusted)")
+knitr::kable(res$int_df, caption = "Pre-Specified Interaction Checks (Likelihood Ratio Test vs. Main-Effects Model)")
+```
+
+```{r mart-fig, results='asis'}
+embed_fig("fig09_martingale_functional_form.png", "Figure 9. Martingale residuals from the null Cox model plotted against continuous predictors (orange line = loess smooth).")
+```
+
+## Final Multivariable Cox PH Model (Table 5)
+
+```{r table5, results='asis'}
+cat(gt::as_raw_html(res$gt_tbl5))
+```
+
+```{r forest-fig, results='asis'}
+embed_fig("fig13_cox_forest_plot.png", "Figure 13. Forest plot of adjusted hazard ratios (95% CI, log scale) from the final primary multivariable Cox PH model (Model A).")
+```
+
+## Proportional Hazards (PH) Assumption (Table 6)
+
+Formal scaled Schoenfeld residual tests (`cox.zph`) confirmed **no violation of the PH assumption** in the primary model across all three time transformations (`km` global `p = 0.782`, `log` global `p = 0.628`, `rank` global `p = 0.749`) and in the categorical sensitivity model (`Model B` global `p = 0.595`). Therefore, **no stratification or time-varying remediation was required**.
+
+```{r table6, results='asis'}
+cat(gt::as_raw_html(res$gt_tbl6))
+```
+
+```{r ph-figs, results='asis'}
+embed_fig("fig10_schoenfeld_residuals.png", "Figure 10. Scaled Schoenfeld residuals with loess smooth and 95% confidence band across transformed follow-up time (1 - S(t), KM scale).")
+embed_fig("fig11_log_minus_log.png", "Figure 11. Log–minus–log survival curves for categorical predictors (visual PH check).")
+```
+
+## Other Model Diagnostics (Influence, Outliers & Multicollinearity)
+
+- **Multicollinearity (VIF):** All variance inflation factors were well below `5.0`, indicating no concerning collinearity.
+- **Deviance & DFBETA residuals:** No extreme leverage distortion invalidating primary conclusions; the 5 largest absolute deviance residuals (`2.86–3.21`) correspond to observed deaths among patients with moderate-to-high predicted hazard (expected under high censoring).
+
+```{r vif-table}
+knitr::kable(res$vif_df, caption = "Multicollinearity Diagnostics (Variance Inflation Factors from Design Matrix)")
+```
+
+```{r diag-fig, results='asis'}
+embed_fig("fig12_influence_deviance.png", "Figure 12. DFBETA influence diagnostics (Panel A) and deviance residuals vs. linear predictor (Panel B).")
+```
+
+## Sensitivity Analyses — Missing Data & Predictor Specifications (Table 7)
+
+Across all five model specifications — complete-case (`n = 660, 40 events`) vs. explicit `"Unknown"` category (`n = 1,121, 66 events`), and continuous vs. `log1p` vs. categorical tumor size/nodes — **larger tumor size** and **greater lymph node burden** remained consistently and significantly associated with worse overall survival.
+
+```{r table7, results='asis'}
+cat(gt::as_raw_html(res$gt_tbl7))
+```
+
+---
+
+# **P**resent — Summary of Key Clinical & Methodological Findings
+
+1. **Overall prognosis:** High short- and medium-term survival (`5-year OS = 91.8%`, 95% CI: `89.5–93.7%`; `60-month RMST = 58.1 months`).
+2. **Primary independent predictors:** Pathologic tumor size (`aHR = 1.48/cm`, 95% CI: `1.13–1.95`, `p = 0.005`) and positive axillary lymph nodes (`aHR = 1.14/node`, 95% CI: `1.04–1.26`, `p = 0.007`).
+3. **Univariable vs. multivariable attenuation:** Age, ER status, and PR status were statistically significant in univariable Kaplan–Meier/Cox analyses (`p < 0.05`) but attenuated after multivariable adjustment (with wide CIs for Grade due to only 2 deaths in Grade 1).
+4. **Key limitations to disclose (STROBE):**
+   - Low event count (`72` overall, `40` complete-case) limits statistical power and yields `EPV = 5.71–6.60`.
+   - High missingness in `histgrad` (23.8%), `er` (28.0%), and `pr` (29.5%); mitigated by sensitivity analysis (`Model C`, `n = 1,121`, `C-index = 0.761`).
+   - Sparse subgroups (`pathscat > 5 cm`, `n = 12`; `Grade 1`, `2` deaths).
+   - Unverifiable recruitment calendar era, exact time-zero definition, and cause-specific mortality coding.
+   - Missing key treatment variables (chemotherapy, endocrine therapy, radiation, surgery type) and HER2 status.
+
+---
+
+# **P**ublish — Reproducible Deliverables
+
+- **Dataset (copied, immutable):** `data/Breast_cancer_survival_AAA.sav`
+- **Reproducible R script:** `R/breast_cancer_survival_RREAAAPP.R`
+- **Planning & governance docs:** `AGENT.md`, `implementation.md`
+- **HTML report:** `reports/breast_cancer_survival_report.html` (self-contained, base64-embedded figures)
+- **Word tables (`.docx`):** `outputs/tables/Table1_Descriptive.docx` through `Table7_Sensitivity_Models.docx`, plus combined `All_Tables_Summary.docx` (and companion `.csv` / `.rtf` files)
+- **300 DPI PNG figures:** `outputs/figures/fig01_*.png` through `fig13_*.png`
+- **Environment record:** `outputs/session_info.txt`
+
+```{r session-info}
+cat(readLines(file.path(root_dir, "outputs", "session_info.txt")), sep = "\n")
+```
